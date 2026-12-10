@@ -262,6 +262,19 @@ if [[ "$GATE_ONLY" == 0 ]]; then
     fi
     cp "$COMPOSED" "$OUT/composed_defconfig"   # what was actually built, kept with the gate logs
     say "config: gki_defconfig + ${FRAGS[*]#$PROJ/} + brand ($LOCALVERSION_STR)"
+    # ── The trusted module-signing cert (see device.conf KMI_SYSTEM_TRUSTED_CERT)
+    # Placed here — after apply-mods.sh and the ksunext integration, whose
+    # pristine-tree checks would otherwise see the untracked file as dirt —
+    # and before bazel: the kernel's certs/Makefile reads it at
+    # CONFIG_SYSTEM_TRUSTED_KEYS, and kleaf's srcs glob(["**"]) picks it up as
+    # an action input. Transient: the EXIT trap's git clean removes it again;
+    # every build re-copies from the project.
+    if [[ -n "${KMI_SYSTEM_TRUSTED_CERT:-}" ]]; then
+      [[ -f "$PROJ/$KMI_SYSTEM_TRUSTED_CERT" ]] || die "no $PROJ/$KMI_SYSTEM_TRUSTED_CERT (KMI_SYSTEM_TRUSTED_CERT)"
+      mkdir -p "$KERNEL_WS/common/certs"
+      cp "$PROJ/$KMI_SYSTEM_TRUSTED_CERT" "$KERNEL_WS/common/certs/"
+      say "trusted cert: $KMI_SYSTEM_TRUSTED_CERT -> common/certs/ (system_dlkm modules verify, as on stock)"
+    fi
     BAZEL_ARGS+=("--defconfig_fragment=//common:${VARIANT}_defconfig")
     brand_source
   fi
@@ -432,8 +445,19 @@ if [[ -d "${KMI_REF_SYSTEM_TREE:-}" ]] && [[ -n "$(find "$KMI_REF_SYSTEM_TREE" -
   else
     echo "RESULT: CLEAN — MODULE_SIG_PROTECT is off; no export is protected" | tee "$OUT/protect-check-system.log"
   fi
+  # ⚠ No abi_symbollist (permitted-import) check for this set: those modules
+  # are Google-signed and the kernel trusts the GKI cert
+  # (CONFIG_SYSTEM_TRUSTED_KEYS, device.conf KMI_SYSTEM_TRUSTED_CERT), so
+  # sig_ok=true and the ANDROID GKI permitted-import restriction — which
+  # applies to UNSIGNED modules only (kernel/module/main.c resolve_symbol())
+  # — does not apply to them, exactly as on the stock kernel. The CRC layer
+  # above still applies to every module; so does the unresolved-import
+  # accounting. Measured reason: zram.ko imports kernel_read_file_from_path,
+  # which is exported with a matching CRC but unlisted AND on
+  # build/kernel/abi/symbols.deny (unlistable) — without the trusted cert the
+  # module is refused with -EACCES: no zram, no swap.
   KMI_UNRESOLVED_EXPECTED="" KMI_KNOWN_BAD_MODULES="${KMI_SYSTEM_KNOWN_BAD:-}" \
-    "$SYSPY" "$PROJ/lib/import_check.py" "$SYMVERS" "$KMI_REF_SYSTEM_TREE" ${SYMBOLLIST:+"$SYMBOLLIST"} \
+    "$SYSPY" "$PROJ/lib/import_check.py" "$SYMVERS" "$KMI_REF_SYSTEM_TREE" \
     | tee "$OUT/import-check-system.log"
   S3=${PIPESTATUS[0]}
 else

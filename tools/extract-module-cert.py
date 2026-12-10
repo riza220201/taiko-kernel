@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Recover the module-signing cert a device's stock kernel trusts, and prove it.
+
+Usage: extract-module-cert.py <signed-module.ko> <stock-kernel-Image> <out.pem>
+
+Why this exists: the taiko's system_dlkm modules (zram.ko et al) are signed
+with Google's per-build GKI key, and the stock kernel embeds exactly that cert
+in its builtin trusted keyring (certs/system_certificates.S). On a kernel that
+does not trust the cert, the modules are "unsigned" (sig_ok=false) and the
+ANDROID GKI permitted-import check refuses any non-listed vmlinux import with
+-EACCES -- measured as zram.ko's kernel_read_file_from_path (2026-12-10).
+Trusting the cert makes them verify, exactly as on stock.
+
+The module's appended PKCS#7 carries no certificate, so the cert is found in
+the stock kernel image: parse the PKCS#7's signer (issuer CN + serial), scan
+the image's DER certificates for the match, then verify the module's
+signature with that cert -- the same crypto the kernel does once the cert is
+trusted. Every step fails loudly; nothing is assumed.
+"""
+import struct, subprocess, sys, os, tempfile
+
+MAGIC = b"~Module signature appended~\n"
+
+
+def die(msg):
+    sys.exit(f"extract-module-cert: {msg}")
+
+
+def module_signature(ko):
+    """-> (pkcs7 blob, module body without the trailer, signer CN, serial)"""
+    data = open(ko, "rb").read()
+    if not data.endswith(MAGIC):
+        die(f"{ko}: no '~Module signature appended~' magic")
+    tail = data[:-len(MAGIC)]
+    _algo, _hash, id_type, signer_len, key_id_len = struct.unpack_from("<BBBBB", tail, -12)
+    (sig_len,) = struct.unpack_from(">I", tail, -4)
+    if id_type != 2:
+        die(f"expected PKEY_ID_PKCS7 (2), got id_type={id_type}")
+    body = tail[:-12]
+    body = body[:-key_id_len] if key_id_len else body
+    body = body[:-signer_len] if signer_len else body
+    p7, mod_body = body[-sig_len:], body[:-sig_len]
+
+    # SignerInfo: issuer CN + serial, via openssl's ASN.1 dump.
+    tmp = tempfile.mkdtemp(prefix="modsig-")
+    p7path = os.path.join(tmp, "sig.p7")
+    open(p7path, "wb").write(p7)
+    dump = subprocess.run(["openssl", "asn1parse", "-inform", "DER", "-in", p7path],
+                          capture_output=True, text=True)
+    if dump.returncode != 0:
+        die("the appended signature is not parseable PKCS#7")
+    cn = serial = None
+    for line in dump.stdout.splitlines():
+        if "UTF8STRING" in line:
+            cn = line.rsplit(":", 1)[1].strip()
+        if "prim: INTEGER" in line and serial is None and ":01" not in line:
+            serial = line.rsplit(":", 1)[1].strip()
+    if not cn or not serial:
+        die("could not read the PKCS#7 signer's CN/serial")
+    return p7, mod_body, cn, serial, p7path
+
+
+def find_cert(image, cn, serial):
+    """Scan the stock kernel for the DER cert with this subject CN and serial."""
+    data = open(image, "rb").read()
+    n, i = len(data), 0
+    hits = []
+    while i < n - 8:
+        if data[i] == 0x30 and data[i+1] == 0x82:
+            total = 4 + ((data[i+2] << 8) | data[i+3])
+            if 200 <= total <= 4096 and i + total <= n and \
+               data[i+4] == 0x30 and data[i+5] in (0x81, 0x82, 0x83):
+                blob = data[i:i+total]
+                p = subprocess.run(["openssl", "x509", "-inform", "DER", "-noout",
+                                    "-subject", "-serial"],
+                                   input=blob, capture_output=True)
+                out = p.stdout.decode("latin1")
+                if p.returncode == 0 and cn in out and serial in out:
+                    hits.append((i, blob))
+                i += total
+                continue
+        i += 1
+    if not hits:
+        die(f"no cert with CN={cn!r} serial={serial} in {image}")
+    if len(hits) > 1:
+        die(f"{len(hits)} matching certs in {image} -- ambiguous, refusing")
+    return hits[0][1]
+
+
+def main():
+    ko, image, outpem = sys.argv[1], sys.argv[2], sys.argv[3]
+    p7, mod_body, cn, serial, p7path = module_signature(ko)
+    print(f"  signer: CN={cn!r} serial={serial}")
+    blob = find_cert(image, cn, serial)
+    der = os.path.join(tmpdir(), "signer.der")
+    open(der, "wb").write(blob)
+    pem = subprocess.run(["openssl", "x509", "-inform", "DER", "-in", der],
+                         capture_output=True, check=True).stdout
+    open(outpem, "wb").write(pem)
+    certfile = outpem
+    # The kernel's check, replayed: PKCS#7 signature over the module body,
+    # signed by a key certified by the cert we will trust.
+    content = os.path.join(tmpdir(), "content")
+    open(content, "wb").write(mod_body)
+    r = subprocess.run(["openssl", "smime", "-verify", "-binary", "-inform", "DER",
+                        "-in", p7path, "-content", content, "-certfile", certfile,
+                        "-noverify", "-out", "/dev/null"], capture_output=True, text=True)
+    # -noverify: the cert is self-signed (a build-time autogenerated key), so
+    # there is no CA chain -- the kernel treats the trusted self-signed cert
+    # itself as the anchor, and this replays exactly that signature check.
+    if "Verification successful" not in r.stderr:
+        die(f"signature does NOT verify against the extracted cert:\n{r.stderr}")
+    print(f"  verified: {ko}'s signature checks out against {outpem}")
+
+
+def tmpdir():
+    if not hasattr(tmpdir, "d"):
+        import tempfile
+        tmpdir.d = tempfile.mkdtemp(prefix="modsig-")
+    return tmpdir.d
+
+
+if __name__ == "__main__":
+    main()
