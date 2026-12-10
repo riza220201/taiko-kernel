@@ -1,4 +1,4 @@
-From 4a598ea9a5df4dd4554d403fcf552d9e75be4fc8 Mon Sep 17 00:00:00 2001
+From 58d722794e34b1e5ad2f1bdd782b6a80f137b334 Mon Sep 17 00:00:00 2001
 From: riza220201 <alhafiz.warior99@gmail.com>
 Date: Thu, 10 Dec 2026 05:28:19 +0700
 Subject: [PATCH] mt6789_gpu_ski: Samsung's /sys/kernel/gpu interface for
@@ -11,25 +11,42 @@ Serve Samsung's SKI files from the helpers mtk_gpu_hal.ko and
 mtk_gpufreq_wrapper_legacy.ko export; kCFI-safe on 6.12 (no .cfi_jt, verbatim
 6.12 declarations). KMI-inert: new self-contained built-in driver.
 
-Taiko re-port (2026-12-10): mtk_get_gpu_loading_avg is not exported by the
-Redmi Pad 2's mtk_gpu_hal.ko (every other helper is, with identical
-MODVERSIONS CRCs to the HOT 60 Pro+'s modules). Requiring all ten held every
-node at -EAGAIN there -- the tester's 'GPU not found'. loading_avg is now
-optional; gpu_busy falls back to mtk_get_gpu_loading.
+Taiko re-port (2026-12-10), two device-specific fixes:
+
+1. mtk_get_gpu_loading_avg is not exported by the Redmi Pad 2's
+   mtk_gpu_hal.ko (every other helper is, with identical MODVERSIONS CRCs to
+   the HOT 60 Pro+'s modules). Requiring all ten held every node at -EAGAIN
+   there -- the tester's 'GPU not found'. loading_avg is now optional;
+   gpu_busy falls back to mtk_get_gpu_loading.
+
+2. The hal's loading getter is ALSO dead on the taiko, for an independent
+   reason: HyperOS userspace writes POLICY_MODE_V2 (64) to
+   /sys/kernel/ged/hal/eb_dvfs_policy, and ged_dvfs_get_gpu_loading() then
+   reads the gpueb sysram instead of the live g_gpu_loading_log. This device
+   has no gpueb (ged's DTS check: 'No gpueb node', gpueb_support: 0), so the
+   read returns 0 forever: the tester's 'Usage: 0% while playing a game'.
+   The dvfs itself is unaffected (it runs the fallback policy on the same
+   PMU numbers). gpu_busy now calls the utilization calculator mali_kbase
+   hands to GED (ged_dvfs_cal_gpu_utilization_ex_fp, an exported pointer
+   variable, dereferenced per read) -- the PMU numbers, before any mode
+   gating. gpu_busy_orig is the raw sample; gpu_busy its exponential average
+   (the dvfs tick is ~4ms; a raw sample flaps 0/100 between frames). The
+   callee's kbase_pm_get_dvfs_metrics is internally spinlock-protected, so
+   the concurrent call is safe; it only splits the shared metrics window.
 
 Change-Id: I4d3df1f34292cfbc49a369d3d49e13cbe2335adb
 ---
- drivers/misc/Kconfig          |  19 ++
+ drivers/misc/Kconfig          |  23 ++
  drivers/misc/Makefile         |   1 +
- drivers/misc/mt6789_gpu_ski.c | 426 ++++++++++++++++++++++++++++++++++
- 3 files changed, 446 insertions(+)
+ drivers/misc/mt6789_gpu_ski.c | 529 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 553 insertions(+)
  create mode 100644 drivers/misc/mt6789_gpu_ski.c
 
 diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
-index b77218c5c..0289b3db8 100644
+index b77218c5c..ba6bcd52d 100644
 --- a/drivers/misc/Kconfig
 +++ b/drivers/misc/Kconfig
-@@ -644,4 +644,23 @@ source "drivers/misc/uacce/Kconfig"
+@@ -644,4 +644,27 @@ source "drivers/misc/uacce/Kconfig"
  source "drivers/misc/pvpanic/Kconfig"
  source "drivers/misc/mchp_pci1xxxx/Kconfig"
  source "drivers/misc/keba/Kconfig"
@@ -49,6 +66,10 @@ index b77218c5c..0289b3db8 100644
 +	  -EAGAIN until the GPU stack is up. mtk_get_gpu_loading_avg is
 +	  optional: some devices running this BSP (measured: Redmi Pad 2)
 +	  do not export it, and gpu_busy falls back to mtk_get_gpu_loading.
++	  gpu_busy prefers the live PMU utilization (the calculator mali
++	  hands to GED, via the exported ged_dvfs_cal_gpu_utilization_ex_fp
++	  pointer), which stays correct even where the MTK loading getter is
++	  gated off by the fdvfs sysfs mode (measured on the Redmi Pad 2).
 +
 +	  If unsure, say Y on MT6789 devices running a GKI 6.12 kernel; on
 +	  devices whose ged.ko carries SKI this is redundant but harmless.
@@ -65,10 +86,10 @@ index a43fcbe55..f40070b32 100644
  obj-$(CONFIG_PKVM_SMC_FILTER)  += pkvm-smc/
 diff --git a/drivers/misc/mt6789_gpu_ski.c b/drivers/misc/mt6789_gpu_ski.c
 new file mode 100644
-index 000000000..15869b585
+index 000000000..4e83677df
 --- /dev/null
 +++ b/drivers/misc/mt6789_gpu_ski.c
-@@ -0,0 +1,426 @@
+@@ -0,0 +1,529 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * mt6789_gpu_ski - Samsung's /sys/kernel/gpu interface for MT6789 GKI kernels
@@ -98,6 +119,21 @@ index 000000000..15869b585
 + * Requiring it made every read return -EAGAIN forever on the taiko -- the
 + * "GPU not found" the tester saw there. gpu_busy falls back to
 + * mtk_get_gpu_loading when it is absent.
++ *
++ * (**) gpu_busy does NOT use mtk_get_gpu_loading on the taiko, because that
++ * getter is dead there for a second, independent reason: HyperOS userspace
++ * writes POLICY_MODE_V2 (64) to /sys/kernel/ged/hal/eb_dvfs_policy, and
++ * ged_dvfs_get_gpu_loading() then reads the loading from the gpueb sysram
++ * instead of the kernel-computed g_gpu_loading_log. This device has no gpueb
++ * (ged's own DTS check: "No gpueb node", gpueb_support: 0), so the sysram
++ * read returns 0 forever -- the tester's "Usage: 0% while playing a game".
++ * The dvfs itself is unaffected (it runs the fallback policy on the same PMU
++ * numbers; ged's debug print shows 100 while gaming). gpu_busy therefore
++ * calls the utilization calculator mali_kbase hands to GED
++ * (ged_dvfs_cal_gpu_utilization_ex_fp, an exported pointer variable) --
++ * the PMU numbers, before any mode gating. gpu_busy_orig is the raw sample,
++ * gpu_busy its exponential average (the dvfs tick is ~4ms; a raw sample
++ * flaps 0/100 between frames).
 + *
 + * They are resolved on first use, because the modules load after every
 + * initcall -- NOT with symbol_get(): this kernel carries the upstream backport
@@ -166,6 +202,39 @@ index 000000000..15869b585
 +extern int gpufreq_get_opp_num(enum gpufreq_target target);
 +extern unsigned int gpufreq_get_freq_by_idx(enum gpufreq_target target, int oppidx);
 +
++/*
++ * The live utilization source. mali_kbase assigns this pointer to
++ * mtk_common_cal_gpu_utilization_ex -- the very call the GED dvfs loop makes
++ * every tick -- and ged.ko exports the pointer as an OBJECT. The walk below
++ * returns its address; the read dereferences it. The 4th argument is void *
++ * in the mali-side definition: keep it void * here too, or the kCFI type
++ * hash of our call site will not match the callee's (a struct pointer hashes
++ * differently) and the first read panics.
++ */
++typedef void (*ski_cal_util_ex_fn)(unsigned int *pui32Loading,
++	unsigned int *pui32Block, unsigned int *pui32Idle, void *Util_Ex);
++
++/* struct GpuUtilization_Ex, verbatim from the 6.12 BSP ged_dvfs.h: the fp
++ * writes it through the void * above; ours only sizes the buffer. */
++struct gpu_utilization_ex {
++	unsigned int util_active;
++	unsigned int util_3d;
++	unsigned int util_ta;
++	unsigned int util_compute;
++	unsigned int util_iter;
++	unsigned int util_mcu;
++	unsigned int util_iter_u_mcu;
++	unsigned int util_active_raw;
++	unsigned int util_iter_raw;
++	unsigned int util_mcu_raw;
++	unsigned int util_irq_raw;
++	unsigned int util_sc_comp_raw;
++	unsigned int util_l2ext_raw;
++	unsigned int util_tiler_raw;
++	unsigned long long delta_time;   /* ns */
++	unsigned int freq;               /* kHz */
++};
++
 +/* ---- lazily resolved module helpers -------------------------------------- */
 +
 +/* 6.12 keeps struct kernel_symbol in kernel/module/internal.h, which is
@@ -202,6 +271,9 @@ index 000000000..15869b585
 +static typeof(&gpufreq_get_cur_volt)		p_cur_volt;
 +static typeof(&gpufreq_get_opp_num)		p_opp_num;
 +static typeof(&gpufreq_get_freq_by_idx)		p_freq_by_idx;
++/* The ADDRESS of ged's exported fp variable (not the function itself); the
++ * read dereferences it, so a late assignment by mali_kbase is still seen. */
++static ski_cal_util_ex_fn			*p_cal_util_ex;
 +
 +/* Limits set through gpu_max_clock / gpu_min_clock (0 = none). */
 +static unsigned int custom_max_khz;
@@ -209,6 +281,7 @@ index 000000000..15869b585
 +
 +#define HAL		"mtk_gpu_hal"
 +#define GPUFREQ		"mtk_gpufreq_wrapper_legacy"
++#define GED		"ged"
 +
 +/*
 + * A callable address for @name exported by module @modname, with a reference
@@ -285,6 +358,9 @@ index 000000000..15869b585
 +	RESOLVE(p_cur_volt, GPUFREQ, gpufreq_get_cur_volt);
 +	RESOLVE(p_opp_num, GPUFREQ, gpufreq_get_opp_num);
 +	RESOLVE(p_freq_by_idx, GPUFREQ, gpufreq_get_freq_by_idx);
++	/* Optional: the live utilization fp (ged.ko exports the pointer;
++	 * mali_kbase assigns it). Preferred by gpu_busy when present. */
++	RESOLVE(p_cal_util_ex, GED, ged_dvfs_cal_gpu_utilization_ex_fp);
 +	/* mtk_get_gpu_loading_avg is deliberately NOT required: the taiko's
 +	 * mtk_gpu_hal.ko does not export it, and requiring it held every node
 +	 * at -EAGAIN there (all ten were required before; the Infinix exports
@@ -293,10 +369,12 @@ index 000000000..15869b585
 +	    p_custom_upbound && p_get_bottom && p_get_ceiling && p_cur_freq &&
 +	    p_cur_volt && p_opp_num && p_freq_by_idx) {
 +		WRITE_ONCE(ski_resolved, true);
-+		pr_info("GED/gpufreq helpers resolved, %d OPPs%s\n",
++		pr_info("GED/gpufreq helpers resolved, %d OPPs%s%s\n",
 +			p_opp_num(TARGET_DEFAULT),
 +			p_get_loading_avg ? "" :
-+			" (no loading_avg here: gpu_busy uses loading)");
++			" (no loading_avg here: gpu_busy uses loading)",
++			(p_cal_util_ex && *p_cal_util_ex) ? "" :
++			" (no utilization fp: gpu_busy falls back to the hal)");
 +	}
 +	mutex_unlock(&ski_lock);
 +
@@ -316,6 +394,45 @@ index 000000000..15869b585
 +
 +/* ---- attributes, Samsung SKI formats -------------------------------------- */
 +
++/*
++ * The live GPU loading, in percent: the same PMU utilization the GED dvfs
++ * loop computes every tick, read straight from mali_kbase's calculator.
++ *
++ * Why not mtk_get_gpu_loading (the hal getter the 10-helper set provides):
++ * it ends in ged_dvfs_get_gpu_loading(), which -- when userspace has written
++ * POLICY_MODE_V2 (64) to /sys/kernel/ged/hal/eb_dvfs_policy, as HyperOS does
++ * -- reads the loading from the gpueb sysram instead of the kernel-computed
++ * g_gpu_loading_log. This device has no gpueb (ged's own DTS check:
++ * "No gpueb node", gpueb_support: 0), so that read returns 0 forever: the
++ * tester's "Usage: 0% while playing a game". The dvfs itself is unaffected
++ * (it runs the fallback policy on the same PMU numbers -- the debug print
++ * shows 100 while gaming). The fp below is the mode-independent source.
++ *
++ * Race note: the dvfs loop calls the same fp under ged's gsGpuUtilLock,
++ * which we cannot take (static). The callee's kbase_pm_get_dvfs_metrics is
++ * internally spinlock-protected, so a concurrent call is safe; it only
++ * splits the shared metrics window, and every window's loading stays a
++ * correct ratio. The inner function touches no dvfs accumulator.
++ */
++static unsigned int ski_live_loading(void)
++{
++	struct gpu_utilization_ex util_ex = { 0 };
++	unsigned int loading = 0, block = 0, idle = 0;
++
++	if (p_cal_util_ex && *p_cal_util_ex) {
++		(*p_cal_util_ex)(&loading, &block, &idle, &util_ex);
++		if (loading > 100)
++			loading = 100;
++		return loading;
++	}
++	if (p_get_loading_avg) {
++		p_get_loading_avg(&loading);
++		return loading;
++	}
++	p_get_loading(&loading);
++	return loading;
++}
++
 +static ssize_t gpu_available_governor_show(struct kobject *kobj,
 +					   struct kobj_attribute *attr, char *buf)
 +{
@@ -334,30 +451,37 @@ index 000000000..15869b585
 +	return scnprintf(buf, PAGE_SIZE, "Mali-G57 MC2\n");
 +}
 +
++/* Exponential average of the live loading, weight 1/4 per read. The dvfs
++ * tick (~4ms) is far finer than any monitor's poll: a raw sample flaps
++ * 0/100 between frames, and Samsung's gpu_busy is the smoothed one. */
++static unsigned int gpu_busy_ema;
++static bool gpu_busy_ema_valid;
++
 +static ssize_t gpu_busy_show(struct kobject *kobj,
 +			     struct kobj_attribute *attr, char *buf)
 +{
-+	unsigned int loading = 0;
++	unsigned int loading;
 +
 +	if (!ski_resolve())
 +		return -EAGAIN;
-+	/* loading_avg when the device exports it; the instantaneous loading is
-+	 * the same counter without the smoothing (taiko and alike). */
-+	if (p_get_loading_avg)
-+		p_get_loading_avg(&loading);
-+	else
-+		p_get_loading(&loading);
-+	return scnprintf(buf, PAGE_SIZE, "%u %%\n", loading);
++	loading = ski_live_loading();
++	if (!gpu_busy_ema_valid) {
++		gpu_busy_ema = loading;
++		gpu_busy_ema_valid = true;
++	} else {
++		gpu_busy_ema = (gpu_busy_ema * 3 + loading) / 4;
++	}
++	return scnprintf(buf, PAGE_SIZE, "%u %%\n", gpu_busy_ema);
 +}
 +
 +static ssize_t gpu_busy_orig_show(struct kobject *kobj,
 +				  struct kobj_attribute *attr, char *buf)
 +{
-+	unsigned int loading = 0;
++	unsigned int loading;
 +
 +	if (!ski_resolve())
 +		return -EAGAIN;
-+	p_get_loading(&loading);
++	loading = ski_live_loading();
 +	return scnprintf(buf, PAGE_SIZE, "%u %%\n", loading);
 +}
 +
