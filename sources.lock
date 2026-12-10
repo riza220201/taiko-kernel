@@ -1,0 +1,54 @@
+# sources.lock — the single source of truth for every out-of-tree commit this
+# project builds from. A branch name is not a pin: branches move, and a build
+# that cannot be re-run is not a build you can stand behind.
+#
+# Sourced by build.sh and the apply-* scripts. Env overrides anything here.
+#
+# ── Why this file is (almost) the Infinix HOT 60 Pro+'s ─────────────────────
+# The Redmi Pad 2 (taiko) ships android16-**5** modules with module_layout
+# 0xe976b219 — byte-identical to the Infinix — on the same ACK branch
+# (android16-6.12-2025-09, 6.12.38, KMI_GENERATION=5). Same KMI generation =
+# same source pin, same toolchain, same patch series, same gate expectations.
+# Everything that differs is in device.conf (the stock images, the vermagics,
+# the reference sets) and in patches/45 (the GPU shim, adapted to the taiko's
+# modules — see that patch's changelog).
+
+# ── Kernel source: Google ACK via the official kleaf manifest ───────────────
+KERNEL_MANIFEST_URL="https://android.googlesource.com/kernel/manifest"
+KERNEL_MANIFEST_BRANCH="common-android16-6.12-lts"   # toolchain/kleaf only; `common` is pinned below
+KERNEL_MANIFEST_REF="cd0692ac8a092d3fc2f6b58fab6b3d5d9a2f8cd8"
+KERNEL_COMMON_REF="e98290e693bd031e11311d065ece74d72455c1df"
+KERNEL_COMMON_VERSION="6.12.38"   # android16-6.12-2025-09, KMI_GENERATION=5
+# The taiko's stock kernel is 6.12.30-android16-5-g6e872b4863d6 (Xiaomi's build
+# of Google's g6e872b4863d6 GKI); our pin is the same generation's ACK branch,
+# 48 fixes later. The KMI is frozen within the generation — the gate verifies.
+KLEAF_BUILD_REF="fb7c474390f227c63b657ef2d8b395cf860b04ea"            # kernel/build (kleaf)
+
+KERNEL_COMMON_BRANCH="android16-6.12-2025-09"   # the device's own KMI line
+
+# ── Toolchain (Neutron clang 24, overriding common/build.config.constants) ──
+CLANG_VERSION="neutron-clang-06092026 (clang 24.0.0git, llvm f42c87ba)"
+CLANG_PREBUILT_REF="r536225"
+RUSTC_VERSION="1.82.0.p2"
+
+# ── ksunext variant: KernelSU-Next v3.4.2 "Wild" (pershoot dev-susfs) + SusFS v2.4.0 ──
+# Same pins as the Infinix v6: the taiko tester roots with the same manager
+# (KernelSU-Next 33760, uapi 6) that the Infinix ships.
+WILDKSU_REF="980cce072b9f62406de0779b30b9632e8e0fcd25"      # pershoot/KernelSU-Next dev-susfs (hot60pro-pin-20261210)
+WILDKSU_VERBASE="b810f4c6e78bbde8fba7a5f5d2d9c609634092ab"                                    # version anchor = merge-base with upstream dev (v3.4.2-405-gb810f4c6e)
+WILDKSU_VER_EXPECT="33760"                                   # 30000 + rev-count(VERBASE); apply script DIES on drift
+SUSFS_REF="6c41e332ee86969fda4a094b2be3b98563a50fec"        # simonpunk gki-android16-6.12 tip 13815a7 (v2.4.0 + symbol_hide fixes + sucompat cred-leak fix) + 3 pershoot picks, 50_ rebased onto e98290e6 + series (hot60pro-susfs-20261210)
+
+# ── Source modifications — VENDORED in patches/ ───────────────────────────────
+# The ported patches themselves are the pin: each is generated against
+# KERNEL_COMMON_REF and applied with strict `git apply` (patches/series). These
+# refs record where each port came FROM, so a re-port starts from the same place.
+# All of them are the Infinix v6 ports except 45, which is re-ported for the
+# taiko's GPU modules (mtk_get_gpu_loading_avg is not exported there).
+BORE_UPSTREAM="firelzrd/bore-scheduler@1e2f57a patches/stable/0001-linux6.12.37-bore-7.0.0.patch"
+NTSYNC_UPSTREAM="torvalds/linux v6.14 drivers/misc/ntsync.c + fixes 61611481f7b5, 180a232ea780"
+REFLEX_UPSTREAM="firelzrd/reflex@f0a6678 patches/0001-linux6.12.74-reflex-v0.4.0.patch (latency_weight=300)"
+BALANCE_UPSTREAM="itel-rs4-kernel patches/rs4/rs4_balance.c (v7)"
+ADIOS_UPSTREAM="firelzrd/adios@6fa79e3 patches/stable/0001-linux6.12.44-ADIOS-3.3.0.patch"
+KCOMPRESSD_UPSTREAM="firelzrd/kcompressd-unofficial@3a42168 patches/stable/0001-linux6.12.44-kcompressd-unofficial-0.5.patch"
+LE9UO_UPSTREAM="firelzrd/le9uo@9d378d1^ le9uo_patches/stable/base/0001-linux6.12.3-le9uo-1.14.patch"
